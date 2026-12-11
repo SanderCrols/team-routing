@@ -38,7 +38,21 @@ type quotaSignal struct {
 	Remaining float64   `json:"remaining"`
 	Reset     time.Time `json:"reset"`
 	At        time.Time `json:"at"`
+	// When this reading, or a later response confirming it, was received.
+	Seen time.Time `json:"seen,omitempty"`
 }
+
+// A quota poll started this long after a response signal was last received
+// supersedes it.
+const signalSupersededAfter = 15 * time.Minute
+
+func (s quotaSignal) lastSeen() time.Time {
+	if s.Seen.After(s.At) {
+		return s.Seen
+	}
+	return s.At
+}
+
 type billingSignal struct {
 	Status string    `json:"status"`
 	At     time.Time `json:"at"`
@@ -229,7 +243,12 @@ func recordAdmissionSignals(auth string, h http.Header, at, now time.Time) []quo
 		// Completions arrive out of order. Within one window keep the lowest
 		// observed allowance, and the newer of two equal observations.
 		if !ok || s.Reset.After(old.Reset.Add(quotaResetJitterSeconds*time.Second)) || (sameQuotaWindow(s.Reset, old.Reset) && (s.Remaining < old.Remaining || s.Remaining == old.Remaining && s.At.After(old.At))) {
+			s.Seen = now
 			admission.Data.Signals[auth][s.Window] = s
+		} else if sameQuotaWindow(s.Reset, old.Reset) && s.Remaining == old.Remaining {
+			// A late completion confirming the stored reading keeps it current.
+			old.Seen = now
+			admission.Data.Signals[auth][s.Window] = old
 		}
 	}
 	if hasBilling {
@@ -350,6 +369,17 @@ func projectAdmission(c candidate, q snapshot, b bucket, rate float64, active in
 		key = "seven_day"
 	}
 	s, ok := admission.Data.Signals[c.ID][key]
+	// An endpoint reading started well after the signal was last received is
+	// the newer reading of the same window, also when it shows more headroom:
+	// a reset grant or usage reset restores quota without moving the reset
+	// time. The blocked account receives no requests, so no response can ever
+	// correct the signal. Any response received after, or shortly before, the
+	// endpoint request started keeps its authority: busy accounts renew the
+	// signal with every response, so this applies only to accounts that have
+	// been idle (or blocked by that very signal) since.
+	if ok && !q.At.IsZero() && q.At.Sub(s.lastSeen()) >= signalSupersededAfter && b.Remaining > s.Remaining {
+		ok = false
+	}
 	if ok && quotaSignalMatches(s, q, b, now) {
 		// Signals can lower a cached allowance, never increase it. An old
 		// response cannot reopen quota or replace a newer window.
